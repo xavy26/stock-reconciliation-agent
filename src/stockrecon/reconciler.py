@@ -50,7 +50,13 @@ def reconcile_world(world: World) -> list[Discrepancy]:
     return found
 
 
-def _ledger_vs_orders(world: World) -> list[Discrepancy]:
+def order_expectations(
+    world: World,
+) -> tuple[dict[_Key, int], dict[tuple[int, int], int]]:
+    """Expected stock effect of orders: per (warehouse, item) and per (order item, item).
+
+    Uses the recipe version valid when each order was placed. Cancelled orders net to zero.
+    """
     wh = world.main_warehouse_id
     products = {p.id: p for p in world.products}
     orders = {o.id: o for o in world.orders}
@@ -84,6 +90,11 @@ def _ledger_vs_orders(world: World) -> list[Discrepancy]:
         for item_id, qty in consumption.items():
             expected_per_oi[(oi.id, item_id)] = -qty * factor
             expected_effect[(wh, item_id)] += -qty * factor
+    return expected_effect, expected_per_oi
+
+
+def _ledger_vs_orders(world: World) -> list[Discrepancy]:
+    expected_effect, expected_per_oi = order_expectations(world)
 
     actual: dict[_Key, int] = defaultdict(int)
     trusted: dict[_Key, int] = defaultdict(int)

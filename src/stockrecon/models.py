@@ -51,6 +51,13 @@ class FixKind(StrEnum):
     COUNTER_SYNC = "COUNTER_SYNC"
 
 
+class ProposalStatus(StrEnum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    STALE = "STALE"  # the discrepancy changed or disappeared before a decision was made
+
+
 class DiscrepancyKind(StrEnum):
     LEDGER_VS_ORDERS = "LEDGER_VS_ORDERS"
     COUNTER_VS_LEDGER = "COUNTER_VS_LEDGER"

@@ -93,3 +93,21 @@ message_log = sa.Table(
     sa.Column("status", sa.String(24), nullable=False),
     sa.Column("detail", sa.Text, nullable=False, server_default=""),
 )
+
+# The only table the agent's database role may write to. A proposal changes nothing by
+# itself; a separate, privileged apply step turns an approved proposal into a ledger row.
+proposals = sa.Table(
+    "proposals",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+    sa.Column("created_at", sa.DateTime, nullable=False),
+    sa.Column("discrepancy_id", sa.String(80), nullable=False),
+    sa.Column("kind", sa.String(24), nullable=False),
+    sa.Column("item_id", sa.Integer, sa.ForeignKey("products.id"), nullable=False),
+    sa.Column("delta", sa.Integer, nullable=False),
+    sa.Column("reason", sa.Text, nullable=False),
+    sa.Column("evidence", sa.Text, nullable=False),  # JSON list of "kind:id" references
+    sa.Column("status", sa.String(16), nullable=False),
+    sa.Column("decided_at", sa.DateTime, nullable=True),
+    sa.Column("decided_by", sa.String(80), nullable=True),
+)

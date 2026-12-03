@@ -6,13 +6,17 @@ readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Luis Paredes Cuenca" }]
 requires-python = ">=3.12"
-dependencies = ["sqlalchemy>=2.0,<3"]
+dependencies = [
+    "mcp>=1.2",
+    "sqlalchemy>=2.0,<3",
+]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2"]
 
 [project.scripts]
 stockrecon = "stockrecon.cli:main"
+stockrecon-mcp = "stockrecon.mcp_server:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "psycopg[binary]>=3.2"]
