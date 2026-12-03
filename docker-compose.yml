@@ -1,0 +1,16 @@
+# Local PostgreSQL for trying the project against a real server.
+# Credentials are development-only defaults; override them with a local .env file.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockrecon}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stockrecon-dev}
+      POSTGRES_DB: ${POSTGRES_DB:-stockrecon}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

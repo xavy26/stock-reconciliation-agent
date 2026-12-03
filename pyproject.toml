@@ -1,0 +1,41 @@
+[project]
+name = "stock-reconciliation-agent"
+version = "0.1.0"
+description = "Synthetic inventory ledger, labeled fault injection and a deterministic reconciler: the foundation for a tool-using reconciliation agent."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Luis Paredes Cuenca" }]
+requires-python = ">=3.12"
+dependencies = ["sqlalchemy>=2.0,<3"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+
+[project.scripts]
+stockrecon = "stockrecon.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "psycopg[binary]>=3.2"]
+
+[build-system]
+requires = ["uv_build>=0.12.4,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "stockrecon"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["postgres: needs a Postgres database (set STOCKRECON_TEST_PG_URL)"]
