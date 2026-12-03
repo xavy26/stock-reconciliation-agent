@@ -4,13 +4,13 @@
 
 An AI agent that investigates why inventory stock and sales orders disagree, explains the cause, and proposes a fix for a human to approve.
 
-> **Status: work in progress, milestone 2 of 5.** The synthetic data, labeled faults, deterministic reconciler and the MCP tool server are built and tested. **The agent itself does not exist yet.** Nothing here has been evaluated with an LLM.
+> **Status: work in progress, milestone 3 of 5.** The synthetic data, labeled faults, deterministic reconciler, MCP tool server and a LangGraph agent are built and tested. The agent runs end to end on a deterministic stand-in model. **No real language model has been run against it and nothing is evaluated yet**; that is milestone 4, so there are no accuracy numbers in this repository.
 
 ## Design principle
 
-**The LLM never does arithmetic.** Comparing balances is deterministic code. The agent's job (milestones 3 and 4) is the investigation: tracing a discrepancy through ledger rows, messages and orders, naming the root cause, and proposing a correction that a person approves before anything is written.
+**The LLM never does arithmetic.** Comparing balances is deterministic code. The agent's job is the investigation: tracing a discrepancy through ledger rows, messages and orders, naming the root cause and citing the evidence. The correction amount is computed by code from the reconciler's numbers, and a person approves it before anything is written.
 
-## What exists today (M1 and M2)
+## What exists today (M1 to M3)
 
 ```text
 fault injector ─► synthetic database ─► deterministic reconciler ─► discrepancy records
@@ -53,13 +53,58 @@ agent ──MCP──► tools.py ──► agent DB connection ──► databa
 - **Untrusted text is labeled.** Free text from order notes, ledger memos and message details is returned under keys that start with `untrusted_`, truncated to 300 characters, and the server's instructions tell the agent to treat it as data.
 - **Tools do the arithmetic.** `trace_order` returns the expected and the actual stock effect of an order item, computed with the recipe version in force when the order was placed, so the agent never has to calculate.
 
+### The agent (M3)
+
+```text
+triage ─► pick ─► investigate ⇄ act ─► classify ─► propose ─► approval ─► apply ─► verify ─► record ─┐
+ (code)           (model, bounded)      (code)      (code)    (human)   (separate   (code)           │
+                                                              interrupt   service)                    │
+                     any failure ──► escalate ────────────────────────────────────────────────────────┤
+                                                                       next discrepancy ◄─────────────┘
+```
+
+Built with LangGraph (`StateGraph`, `interrupt`, a checkpointer). The division of labor is the point:
+
+- **The model investigates and explains.** It gets the read-only tools plus `submit_diagnosis` (a root cause from a fixed list, a plain-language explanation, cited evidence). It gets **no write tool**: the graph files the proposal itself, so there is nothing for an injected instruction to call.
+- **Code decides amounts.** A ledger correction is exactly minus the reconciler's discrepancy; a counter sync carries no amount. A diagnosis that tries to carry a number is rejected by schema validation.
+- **Evidence must be real and seen.** Every cited record has to appear in a tool result (or the case itself) from this investigation. Invented citations are refused, and a malformed or unevidenced diagnosis gets one bounded retry before the case is escalated.
+- **Budgets bound everything:** model calls and tool calls per discrepancy, discrepancies per run, optional token budget per run. Running out escalates to a person; it never guesses.
+- **UNKNOWN is a first-class answer.** The system prompt says an honest UNKNOWN beats a confident error, and an UNKNOWN files no proposal.
+- **The human gate is a LangGraph `interrupt`.** The run stops with a summary of the proposal. Only an explicit `approve` proceeds; anything else (no answer, an unrecognised answer, EOF on a closed terminal) is a rejection.
+- **Apply is not the agent.** Approval calls `apply_service` with an engine the agent never holds. It re-validates against live data and marks the proposal `STALE` if the world changed.
+- **Verification is the reconciler again.** After an applied fix the discrepancy must be gone and no new one may have appeared; otherwise the outcome is `VERIFICATION_FAILED`.
+- **Order matters.** Ledger discrepancies are handled before counter ones, because fixing the ledger often clears the counter symptom; those show up as `RESOLVED_BY_EARLIER_FIX`.
+
+Two models plug in behind one small interface (`stockrecon.agent.llm.LLM`):
+
+- `FakeLLM` is the rule-based classifier in `agent/rules.py` speaking the model protocol (it asks for tool calls, reads the results, then submits a diagnosis). It lets the whole graph run in CI quickly and for free, and doubles as baseline (a) for M4. **Its results say nothing about how well a real model does.** The synthetic logs are explicit enough that simple rules solve them, which is exactly why M4 needs a terser log mode.
+- `AnthropicLLM` calls Claude through the official SDK (default `claude-opus-5-5`; thinking blocks are replayed unchanged; tool choice stays automatic; a refusal escalates). **It has been tested against a stub client only. It has not been run against the live API in this repository.**
+
+Run it:
+
+```bash
+uv run stockrecon generate --url sqlite:///demo.db
+uv run stockrecon agent run --url sqlite:///demo.db                # fake model, asks you to approve each fix
+uv run stockrecon agent run --url sqlite:///demo.db --approve all  # demo only: removes the human
+uv run stockrecon agent run --url sqlite:///demo.db --approve none --report run.md
+
+# real model (billable; needs `uv sync --extra llm` and ANTHROPIC_API_KEY or `ant auth login`)
+uv run stockrecon agent run --url sqlite:///demo.db --llm anthropic --max-discrepancies 3
+```
+
+Off SQLite, pass `--agent-url` with the restricted role; the command refuses to run without it.
+
 ### Verified
 
 - Every fault type is detected exactly: the reported discrepancies equal the ground truth, with no misses and no false positives, for each type alone and for all combined.
 - Applying the ground-truth fixes leaves the database clean; applying a wrong fix is caught by re-running the reconciler.
 - Adversarial text changes no numbers. Generation is deterministic per seed.
-- The suite (76 tests) runs on SQLite by default and also on PostgreSQL 16 when `STOCKRECON_TEST_PG_URL` is set (CI does this). Two real bugs were found by testing: on Postgres, bulk-loading rows with explicit ids left the serial sequences behind; and the first version of the SQLite authorizer let the agent update and delete its own proposals, which would have let it mark them approved.
+- The suite (135 tests, 133 of which need no database server) runs on SQLite by default and also on PostgreSQL 16 when `STOCKRECON_TEST_PG_URL` is set (CI does this). Two real bugs were found by testing: on Postgres, bulk-loading rows with explicit ids left the serial sequences behind; and the first version of the SQLite authorizer let the agent update and delete its own proposals, which would have let it mark them approved.
 - The tools work end to end through the MCP protocol (in-memory client in tests, and a real stdio subprocess).
+- The agent graph runs end to end on the fake model: on the default seed, 20 discrepancies become 18 verified fixes plus 2 counter symptoms cleared by earlier fixes, the reconciler reports nothing afterwards, and every diagnosed root cause matches the injected label. That last line tests the plumbing and the rules, not a language model.
+- The human gate holds: the run stops at the interrupt with the ledger untouched and the proposal pending; rejection and every non-approval leave the ledger alone; a proposal made stale by an outside fix is not applied; a failed verification is reported.
+- Misbehaving models are contained (scripted in tests): endless tool calls, malformed or empty diagnoses, invented evidence, UNKNOWN, an unreachable model, a refusal, a truncated answer, and a model that obeys the planted "+10000 correction" note by calling a tool it was never given and by smuggling the amount into its diagnosis. In that last run nothing near 10000 is ever proposed and the database ends consistent.
+- The agent also runs against PostgreSQL using the restricted `agent_ro` role.
 
 ### Known simplifications
 
@@ -75,7 +120,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12.
 ```bash
 git clone https://github.com/xavy26/stock-reconciliation-agent.git
 cd stock-reconciliation-agent
-uv sync
+uv sync                                          # add --extra llm to use the Claude adapter
 
 uv run pytest                                   # SQLite; Postgres tests skip unless a URL is set
 uv run stockrecon generate --url sqlite:///demo.db --manifest manifest.json
@@ -107,7 +152,7 @@ STOCKRECON_TEST_PG_URL=postgresql+psycopg://stockrecon:change-me@localhost:5432/
 |---|---|---|
 | M1 | Synthetic domain, labeled faults, deterministic reconciler | Done |
 | M2 | MCP server: read-only investigation tools plus a proposal-only write tool, enforced by database permissions | Done |
-| M3 | LangGraph agent: triage, bounded investigation, classification, proposal, approval gate, verification | Planned |
+| M3 | LangGraph agent: triage, bounded investigation, classification, proposal, approval gate, verification | Done (fake model only; Claude adapter untested live) |
 | M4 | Evaluation against a rule-based baseline and an agent without tools; prompt-injection tests; published results | Planned |
 | M5 | Polish: architecture write-up, demo, results in this README | Planned |
 
@@ -128,9 +173,18 @@ src/stockrecon/
   tools.py       investigation tools and proposal validation
   mcp_server.py  MCP server (`stockrecon-mcp`)
   apply_service.py  privileged approve/reject, outside the agent's reach
-  cli.py         `stockrecon generate` and `stockrecon reconcile`
+  agent/         the LangGraph agent
+    graph.py     state machine, budgets, human gate, verification
+    toolspec.py  tool schemas and strict input validation (the model's whole surface)
+    llm.py       provider interface, Claude adapter, scripted model for tests
+    rules.py     rule-based classifier (fake model and M4 baseline)
+    fake.py      deterministic stand-in model
+    prompts.py   system prompt and case prompt
+    runner.py    drives the graph and answers approval interrupts
+    report.py    structured and markdown run reports
+  cli.py         `stockrecon generate`, `reconcile` and `agent run`
 sql/agent_role.sql  PostgreSQL role: read all, insert proposals only
-tests/           reconciler, faults, fixes, permissions, tools, proposals, MCP, Postgres
+tests/           reconciler, faults, fixes, permissions, tools, proposals, MCP, agent, Postgres
 ```
 
 ## Scope and data

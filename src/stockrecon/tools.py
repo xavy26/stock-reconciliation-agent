@@ -57,7 +57,7 @@ def _page(limit: int, offset: int = 0) -> tuple[int, int]:
     return limit, offset
 
 
-def _discrepancy_dict(d: Discrepancy, max_suspects: int = 10) -> dict[str, Any]:
+def discrepancy_to_dict(d: Discrepancy, max_suspects: int = 10) -> dict[str, Any]:
     return {
         "discrepancy_id": d.id,
         "kind": d.kind.value,
@@ -93,7 +93,7 @@ class InvestigationTools:
         found = self._discrepancies()
         return {
             "total": len(found),
-            "discrepancies": [_discrepancy_dict(d) for d in found[:limit]],
+            "discrepancies": [discrepancy_to_dict(d) for d in found[:limit]],
         }
 
     def get_item(self, item_id: int) -> dict[str, Any]:

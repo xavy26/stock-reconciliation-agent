@@ -7,19 +7,30 @@ license = { text = "MIT" }
 authors = [{ name = "Luis Paredes Cuenca" }]
 requires-python = ">=3.12"
 dependencies = [
+    "langgraph>=1.2.25",
     "mcp>=1.2",
+    "pydantic>=2.14.4",
     "sqlalchemy>=2.0,<3",
 ]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2"]
+llm = [
+    "anthropic>=2.16.0",
+]
 
 [project.scripts]
 stockrecon = "stockrecon.cli:main"
 stockrecon-mcp = "stockrecon.mcp_server:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "psycopg[binary]>=3.2"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "psycopg[binary]>=3.2",
+    "anthropic>=2.16.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.12.4,<0.13.0"]

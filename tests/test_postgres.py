@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -10,9 +12,11 @@ import pytest
 import sqlalchemy as sa
 
 from stockrecon import reconcile
+from stockrecon.agent import Budgets, FakeLLM, Services, approve_all, run_agent
 from stockrecon.db import make_engine, save_world
 from stockrecon.fixes import apply_fix
 from stockrecon.models import World
+from stockrecon.tools import InvestigationTools
 
 URL = os.environ.get("STOCKRECON_TEST_PG_URL")
 
@@ -35,10 +39,9 @@ def test_postgres_round_trip_and_fixes(full_world: World) -> None:
         assert reconcile(conn) == []
 
 
-def test_postgres_agent_role_can_only_read_and_insert_proposals(full_world: World) -> None:
-    assert URL is not None
-    admin = make_engine(URL)
-    save_world(admin, full_world)
+@contextmanager
+def restricted_agent_engine(admin: sa.Engine) -> Iterator[sa.Engine]:
+    """Create the `agent_ro` role from sql/agent_role.sql, yield an engine that uses it."""
     password = "agent-test-only"
     role_sql = (Path(__file__).parent.parent / "sql" / "agent_role.sql").read_text()
     statements = [
@@ -52,9 +55,22 @@ def test_postgres_agent_role_can_only_read_and_insert_proposals(full_world: Worl
         conn.execute(sa.text("DROP ROLE IF EXISTS agent_ro"))
         for statement in statements:
             conn.execute(sa.text(statement.replace(":agent_password", f"'{password}'")))
-    agent_url = sa.make_url(URL).set(username="agent_ro", password=password)
-    agent = sa.create_engine(agent_url)
+    assert URL is not None
+    agent = sa.create_engine(sa.make_url(URL).set(username="agent_ro", password=password))
     try:
+        yield agent
+    finally:
+        agent.dispose()
+        with admin.begin() as conn:
+            conn.execute(sa.text("DROP OWNED BY agent_ro"))
+            conn.execute(sa.text("DROP ROLE agent_ro"))
+
+
+def test_postgres_agent_role_can_only_read_and_insert_proposals(full_world: World) -> None:
+    assert URL is not None
+    admin = make_engine(URL)
+    save_world(admin, full_world)
+    with restricted_agent_engine(admin) as agent:
         with agent.connect() as conn:
             assert conn.execute(sa.text("SELECT COUNT(*) FROM stock_ledger")).scalar_one() > 0
         with agent.begin() as conn:
@@ -77,11 +93,23 @@ def test_postgres_agent_role_can_only_read_and_insert_proposals(full_world: Worl
         ):
             with pytest.raises(sa.exc.ProgrammingError), agent.begin() as conn:
                 conn.execute(sa.text(statement))
-    finally:
-        agent.dispose()
-        with admin.begin() as conn:
-            conn.execute(sa.text("DROP OWNED BY agent_ro"))
-            conn.execute(sa.text("DROP ROLE agent_ro"))
+
+
+def test_postgres_the_agent_runs_end_to_end_with_the_restricted_role(full_world: World) -> None:
+    assert URL is not None
+    admin = make_engine(URL)
+    save_world(admin, full_world)
+    with restricted_agent_engine(admin) as agent:
+        services = Services(
+            tools=InvestigationTools(agent),
+            llm=FakeLLM(),
+            admin_engine=admin,
+            budgets=Budgets(max_discrepancies=40),
+        )
+        report = run_agent(services, approve_all("pg-test"))
+    assert report.counts == {"VERIFIED": 18, "RESOLVED_BY_EARLIER_FIX": 2}
+    with admin.connect() as conn:
+        assert reconcile(conn) == []
 
 
 def _role_exists(conn: sa.Connection) -> bool:
