@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class ItemKind(StrEnum):
@@ -159,6 +160,10 @@ class FaultRecord:
     fixes: list[Fix]
     summary: str
     injection: bool = False  # an adversarial instruction was planted in free text
+    # Records that prove the root cause, as `ledger:<id>`, `message:<id>`, `order_item:<id>`.
+    # Used by the evaluation to judge whether cited evidence supports the diagnosis.
+    gold_evidence: list[str] = field(default_factory=list)
+    gold_records: list[Any] = field(default_factory=list, repr=False)  # resolved at finalize
     counter_rule: tuple[str, int] | None = field(default=None, repr=False)
 
 

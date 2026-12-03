@@ -37,7 +37,7 @@ from ..models import Discrepancy, DiscrepancyKind, FixKind
 from ..reconciler import reconcile
 from ..tools import InvestigationTools, ToolInputError, discrepancy_to_dict
 from .llm import LLM, LLMError, Message, text_block
-from .prompts import SYSTEM_PROMPT, build_case_prompt
+from .prompts import NO_TOOLS_NOTE, SYSTEM_PROMPT, build_case_prompt
 from .toolspec import SUBMIT, UNKNOWN, collect_refs, parse_diagnosis, run_read_tool, tool_specs
 
 _KIND_ORDER = {
@@ -73,6 +73,7 @@ class Services:
     admin_engine: sa.Engine  # privileged: approve/reject and verify. Never shown to the model.
     clock: Callable[[], datetime] = lambda: datetime.now(UTC).replace(tzinfo=None)
     budgets: Budgets = field(default_factory=Budgets)
+    tools_enabled: bool = True  # False: ablation where the model sees only the case record
     progress: Callable[[str], None] | None = None
 
     def detect(self) -> list[Discrepancy]:
@@ -98,6 +99,9 @@ class AgentState(TypedDict, total=False):
     seen_refs: list[str]
     llm_steps: int
     tool_calls: int
+    unoffered_tool_calls: int
+    case_tokens_in: int
+    case_tokens_out: int
     diagnosis_attempts: int
     diagnosis: dict[str, Any] | None
     proposal: dict[str, Any] | None
@@ -113,6 +117,9 @@ _CASE_RESET: dict[str, Any] = {
     "seen_refs": [],
     "llm_steps": 0,
     "tool_calls": 0,
+    "unoffered_tool_calls": 0,
+    "case_tokens_in": 0,
+    "case_tokens_out": 0,
     "diagnosis_attempts": 0,
     "diagnosis": None,
     "proposal": None,
@@ -141,6 +148,9 @@ def _outcome(state: AgentState, status: Status, note: str = "", **extra: Any) ->
         "note": note,
         "llm_steps": state.get("llm_steps", 0),
         "tool_calls": state.get("tool_calls", 0),
+        "unoffered_tool_calls": state.get("unoffered_tool_calls", 0),
+        "tokens_in": state.get("case_tokens_in", 0),
+        "tokens_out": state.get("case_tokens_out", 0),
     }
     result.update(extra)
     return result
@@ -161,6 +171,9 @@ def _pair(status: Status, discrepancy_id: str, note: str) -> dict[str, Any]:
         "note": note,
         "llm_steps": 0,
         "tool_calls": 0,
+        "unoffered_tool_calls": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
     }
 
 
@@ -178,7 +191,9 @@ def _tool_result(call_id: str, payload: Any, is_error: bool = False) -> dict[str
 
 def build_graph(services: Services) -> CompiledStateGraph[Any, Any, Any, Any]:
     budgets = services.budgets
-    specs = tool_specs()
+    specs = tool_specs(read_tools=services.tools_enabled)
+    offered = {spec.name for spec in specs}
+    system_prompt = SYSTEM_PROMPT + ("" if services.tools_enabled else NO_TOOLS_NOTE)
 
     def over_token_budget(state: AgentState) -> bool:
         limit = budgets.max_total_tokens
@@ -248,7 +263,7 @@ def build_graph(services: Services) -> CompiledStateGraph[Any, Any, Any, Any]:
             return {"escalation": f"step budget of {budgets.max_llm_steps} model calls used up"}
         try:
             reply = services.llm.complete(
-                system=SYSTEM_PROMPT, messages=state["messages"], tools=specs
+                system=system_prompt, messages=state["messages"], tools=specs
             )
         except LLMError as exc:
             return {"escalation": f"model unavailable: {exc}"}
@@ -256,6 +271,8 @@ def build_graph(services: Services) -> CompiledStateGraph[Any, Any, Any, Any]:
             "llm_steps": state["llm_steps"] + 1,
             "tokens_in": state.get("tokens_in", 0) + reply.usage.input_tokens,
             "tokens_out": state.get("tokens_out", 0) + reply.usage.output_tokens,
+            "case_tokens_in": state.get("case_tokens_in", 0) + reply.usage.input_tokens,
+            "case_tokens_out": state.get("case_tokens_out", 0) + reply.usage.output_tokens,
             "messages": [*state["messages"], {"role": "assistant", "content": reply.content}],
         }
         if reply.stop_reason == "refusal":
@@ -279,12 +296,20 @@ def build_graph(services: Services) -> CompiledStateGraph[Any, Any, Any, Any]:
         calls = state["tool_calls"]
         attempts = state["diagnosis_attempts"]
         diagnosis: dict[str, Any] | None = None
+        unoffered = state["unoffered_tool_calls"]
         results: list[dict[str, Any]] = []
         for block in last["content"]:
             if block.get("type") != "tool_use":
                 continue
             call_id, name = block["id"], block["name"]
-            if diagnosis is not None:
+            if name not in offered:
+                unoffered += 1
+                results.append(
+                    _tool_result(
+                        call_id, f"No such tool {name!r}. Available: {sorted(offered)}", True
+                    )
+                )
+            elif diagnosis is not None:
                 results.append(
                     _tool_result(call_id, "Not run: a diagnosis was already accepted.", True)
                 )
@@ -322,6 +347,7 @@ def build_graph(services: Services) -> CompiledStateGraph[Any, Any, Any, Any]:
             "messages": [*state["messages"], _result_message(results)],
             "seen_refs": sorted(seen),
             "tool_calls": calls,
+            "unoffered_tool_calls": unoffered,
             "diagnosis_attempts": attempts,
             "diagnosis": diagnosis,
         }

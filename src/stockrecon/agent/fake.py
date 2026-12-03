@@ -13,7 +13,7 @@ from collections.abc import Sequence
 
 from .llm import LLMReply, Message, ToolSpec, Usage, text_block, tool_use_block
 from .prompts import extract_case
-from .rules import Call, Observation, Verdict, decide
+from .rules import Call, Observation, Verdict, decide, record_only
 from .toolspec import SUBMIT
 
 
@@ -79,3 +79,13 @@ class FakeLLM:
             tool_use_block(f"toolu_fake_{issued + 1}", SUBMIT, payload),
         ]
         return LLMReply(blocks, "tool_use", Usage())
+
+
+class RecordOnlyFake:
+    """Stand-in for the no-tools ablation: answers from the case record and nothing else."""
+
+    def complete(
+        self, *, system: str, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> LLMReply:
+        case = extract_case(_first_text(messages[0]))
+        return FakeLLM._submit(record_only(case), 0)

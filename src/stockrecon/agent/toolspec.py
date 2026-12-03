@@ -128,10 +128,13 @@ _SUBMIT_DESCRIPTION = (
 )
 
 
-def tool_specs() -> list[ToolSpec]:
+def tool_specs(read_tools: bool = True) -> list[ToolSpec]:
+    """The model's tools. `read_tools=False` leaves only `submit_diagnosis` (the no-tools
+    ablation: the model must answer from the discrepancy record alone)."""
     specs = [
         ToolSpec(name, description, model.model_json_schema())
         for name, (description, model, _) in _READ_TOOLS.items()
+        if read_tools
     ]
     specs.append(ToolSpec(SUBMIT, _SUBMIT_DESCRIPTION, SubmitDiagnosisInput.model_json_schema()))
     return specs

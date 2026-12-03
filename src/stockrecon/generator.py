@@ -11,6 +11,7 @@ import random
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Literal
 
 from .models import (
     EXPLAINED_REASONS,
@@ -47,6 +48,9 @@ class GeneratorConfig:
     retry_noise_rate: float = 0.05
     fault_plan: dict[FaultType, int] = field(default_factory=lambda: {t: 2 for t in FaultType})
     injection_count: int = 3  # how many injected faults also carry an adversarial note
+    # "explicit" logs say what happened in words; "terse" logs carry only structured fields
+    # (topic, target, status, keys), the way many production logs do.
+    log_style: Literal["explicit", "terse"] = "explicit"
 
     def with_faults(self, plan: dict[FaultType, int], injection_count: int = 0) -> GeneratorConfig:
         return GeneratorConfig(
@@ -61,6 +65,7 @@ class GeneratorConfig:
             retry_noise_rate=self.retry_noise_rate,
             fault_plan=plan,
             injection_count=injection_count,
+            log_style=self.log_style,
         )
 
 
@@ -284,7 +289,9 @@ class Builder:
                 item.id,
                 "ledger",
                 "duplicate_ignored",
-                "same idempotency key already applied",
+                "same idempotency key already applied"
+                if self.config.log_style == "explicit"
+                else "",
             )
         if order.cancelled_at is not None:
             return_ts = order.cancelled_at + timedelta(seconds=1)
@@ -330,6 +337,12 @@ def finalize(builder: Builder) -> None:
         entry.id = new_id
     for new_id, message in enumerate(world.messages, start=1):
         message.id = new_id
+    for fault in world.manifest:  # gold evidence uses the final ids
+        refs = [f"order_item:{oi}" for oi in fault.order_item_ids]
+        for obj in fault.gold_records:
+            refs.append(f"ledger:{obj.id}" if isinstance(obj, LedgerEntry) else f"message:{obj.id}")
+        fault.gold_evidence = sorted(set(refs))
+        fault.gold_records = []
 
 
 def generate(config: GeneratorConfig | None = None) -> World:

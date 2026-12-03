@@ -1,6 +1,6 @@
 """The LangGraph agent: bounded investigation, human approval, verification."""
 
-from .fake import FakeLLM
+from .fake import FakeLLM, RecordOnlyFake
 from .graph import Budgets, Services, Status, build_graph
 from .llm import DEFAULT_MODEL, LLM, AnthropicLLM, LLMError, LLMReply, ScriptedLLM, Usage
 from .report import RunReport
@@ -15,6 +15,7 @@ __all__ = [
     "FakeLLM",
     "LLMError",
     "LLMReply",
+    "RecordOnlyFake",
     "RunReport",
     "ScriptedLLM",
     "Services",

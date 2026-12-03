@@ -119,6 +119,70 @@ def _agent_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_seeds(text: str) -> list[int]:
+    seeds: list[int] = []
+    for part in text.split(","):
+        low, _, high = part.partition("-")
+        seeds.extend(range(int(low), int(high or low) + 1))
+    return seeds
+
+
+def _eval_run(args: argparse.Namespace) -> int:
+    from .eval.cache import CachedLLM
+    from .eval.runner import ALL_SYSTEMS, LIVE, run_eval
+
+    systems = args.systems.split(",")
+    unknown = [s for s in systems if s not in ALL_SYSTEMS]
+    if unknown:
+        print(f"error: unknown systems {unknown}; choose from {list(ALL_SYSTEMS)}", file=sys.stderr)
+        return 2
+    live = [s for s in systems if s in LIVE]
+    if live and not args.confirm_spend:
+        print(
+            f"error: {live} call a real model and cost money. Run `stockrecon eval estimate` "
+            "first, then repeat with --confirm-spend (or --replay-only for cached replies only).",
+            file=sys.stderr,
+        )
+        return 2
+    factory = None
+    models: dict[str, str] = {}
+    if live:
+        cache_dir = Path(args.cache)
+        for name in live:
+            models[name] = args.model
+
+        def factory(name: str) -> LLM:
+            inner = None if args.replay_only else AnthropicLLM(model=args.model, effort=args.effort)
+            return CachedLLM(
+                inner, cache_dir / f"{name}-{args.model}.jsonl", args.model, args.replay_only
+            )
+
+    result = run_eval(
+        systems,
+        _parse_seeds(args.seeds),
+        args.styles.split(","),
+        args.injections,
+        factory,
+        models,
+        progress=print,
+    )
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "results.json").write_text(json.dumps(result, indent=2))
+    (out / "RESULTS.md").write_text(result["markdown"])
+    print()
+    print(result["markdown"])
+    print(f"written to {out}/")
+    return 0
+
+
+def _eval_estimate(args: argparse.Namespace) -> int:
+    from .eval.estimate import estimate
+
+    print(estimate(_parse_seeds(args.seeds), args.styles.split(","), args.injections, args.model))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="stockrecon", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -153,6 +217,33 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--report", help="write the markdown report to this file")
     run.add_argument("--json", help="write the structured report to this file")
     run.set_defaults(handler=_agent_run)
+
+    ev = commands.add_parser("eval", help="score diagnosis accuracy against injected ground truth")
+    ev_commands = ev.add_subparsers(dest="eval_command", required=True)
+    for name, handler in (("run", _eval_run), ("estimate", _eval_estimate)):
+        sub = ev_commands.add_parser(
+            name,
+            help="run the evaluation"
+            if name == "run"
+            else "estimate the cost of the live systems without spending",
+        )
+        sub.add_argument("--seeds", default="1-5", help="e.g. 1-5 or 1,3,9")
+        sub.add_argument("--styles", default="explicit,terse")
+        sub.add_argument("--injections", type=int, default=6, help="faults carrying planted text")
+        sub.add_argument("--model", default=DEFAULT_MODEL)
+        sub.set_defaults(handler=handler)
+        if name == "run":
+            sub.add_argument(
+                "--systems",
+                default="rules,record-only,fake-agent,fake-agent-no-tools",
+                help="comma list from: rules, record-only, fake-agent, fake-agent-no-tools, "
+                "agent, agent-no-tools (the last two use a real model)",
+            )
+            sub.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+            sub.add_argument("--out", default="results")
+            sub.add_argument("--cache", default="results/model-cache")
+            sub.add_argument("--confirm-spend", action="store_true")
+            sub.add_argument("--replay-only", action="store_true", help="never call the model")
 
     args = parser.parse_args(argv)
     return int(args.handler(args))

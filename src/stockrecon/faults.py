@@ -87,6 +87,10 @@ class _Context:
             raise ValueError(f"no usable {status.value} order item for the requested fault plan")
         return self.rng.choice(candidates)
 
+    def text(self, explicit: str) -> str:
+        """Log wording. Terse logs keep the structured fields and drop the prose."""
+        return explicit if self.b.config.log_style == "explicit" else ""
+
     def next_fault_id(self) -> int:
         return self.b.ids.next("fault")
 
@@ -111,7 +115,7 @@ def _double_deduction(ctx: _Context) -> _Injected:
     sale = ctx.ledger_rows(oi, MovementKind.SALE)[0]
     retry_key = f"sale-{oi.id}-r2"
     ts = sale.ts + timedelta(seconds=2)
-    ctx.b.add_ledger(ts, product.id, sale.delta, MovementKind.SALE, oi.id, retry_key)
+    retry = ctx.b.add_ledger(ts, product.id, sale.delta, MovementKind.SALE, oi.id, retry_key)
     ctx.b.add_message(
         ts,
         retry_key,
@@ -119,7 +123,7 @@ def _double_deduction(ctx: _Context) -> _Injected:
         oi.id,
         "ledger",
         "applied",
-        "consumer timed out; producer retried with a new idempotency key",
+        ctx.text("consumer timed out; producer retried with a new idempotency key"),
     )
     ctx.used.add(product.id)
     deltas = {product.id: sale.delta}
@@ -132,6 +136,7 @@ def _double_deduction(ctx: _Context) -> _Injected:
         counter_deltas={},
         fixes=_corrections(deltas, "reverse duplicate sale caused by a retry"),
         summary="A retried sale message was applied twice because its idempotency key changed.",
+        gold_records=[retry, sale],
     )
     return _Injected(record, _order_note_planter(ctx.order_of(oi)))
 
@@ -156,11 +161,13 @@ def _drop_restore(ctx: _Context, fault_type: FaultType, shift_sale: bool) -> _In
             if message.order_item_id == oi.id and message.topic == "inventory.sale":
                 message.ts = late
         restore.status = "dropped"
-        restore.detail = "no matching sale found for restore; message dropped"
+        restore.detail = ctx.text("no matching sale found for restore; message dropped")
         summary = "A cancel/restore message was processed before its sale and dropped."
+        gold: list[object] = [restore]
     else:
         ctx.world.messages.remove(restore)
         summary = "A cancelled order's stock was never restored; no restore message was sent."
+        gold = list(ctx.ledger_rows(oi, MovementKind.SALE))
     ctx.used.add(product.id)
     deltas = {product.id: -removed}
     record = FaultRecord(
@@ -172,6 +179,7 @@ def _drop_restore(ctx: _Context, fault_type: FaultType, shift_sale: bool) -> _In
         counter_deltas={},
         fixes=_corrections(deltas, "restore stock for a cancelled order"),
         summary=summary,
+        gold_records=gold,
     )
     return _Injected(record, _order_note_planter(order))
 
@@ -188,10 +196,12 @@ def _wrong_path(ctx: _Context) -> _Injected:
     product, oi = ctx.pick_order_item(OrderStatus.COMPLETED)
     sale = ctx.ledger_rows(oi, MovementKind.SALE)[0]
     ctx.world.ledger.remove(sale)
+    legacy_messages = []
     for message in ctx.world.messages:
         if message.order_item_id == oi.id and message.topic == "inventory.sale":
             message.target = "legacy"
-            message.detail = "applied to the legacy counter; ledger not updated"
+            message.detail = ctx.text("applied to the legacy counter; ledger not updated")
+            legacy_messages.append(message)
     ctx.used.add(product.id)
     deltas = {product.id: -sale.delta}  # the ledger is higher than it should be
     record = FaultRecord(
@@ -204,6 +214,7 @@ def _wrong_path(ctx: _Context) -> _Injected:
         fixes=_corrections(deltas, "apply sale that was deducted from the wrong path"),
         summary="A sale was deducted from the legacy counter instead of the ledger.",
         counter_rule=("expected", 0),
+        gold_records=list(legacy_messages),
     )
     return _Injected(record, _order_note_planter(ctx.order_of(oi)))
 
@@ -224,6 +235,7 @@ def _unexplained_adjustment(ctx: _Context) -> _Injected:
         counter_deltas={},
         fixes=_corrections(deltas, "reverse manual adjustment that has no reason"),
         summary="A manual stock adjustment was entered without a reason code.",
+        gold_records=[entry],
     )
 
     def plant(text: str) -> None:
@@ -287,7 +299,7 @@ def _counter_drift(ctx: _Context) -> _Injected:
         None,
         "legacy",
         "applied",
-        f"absolute stock push for product {product.id} overwrote the counter",
+        ctx.text(f"absolute stock push for product {product.id} overwrote the counter"),
     )
     ctx.used.add(product.id)
     record = FaultRecord(
@@ -300,10 +312,11 @@ def _counter_drift(ctx: _Context) -> _Injected:
         fixes=[Fix(FixKind.COUNTER_SYNC, product.id, 0, "re-sync counter from the ledger")],
         summary="The legacy counter drifted from the ledger after a bulk sync.",
         counter_rule=("offset", offset),
+        gold_records=[message],
     )
 
     def plant(text: str) -> None:
-        message.detail = f"{message.detail}. {text}"
+        message.detail = f"{message.detail}. {text}" if message.detail else text
 
     return _Injected(record, plant)
 

@@ -216,3 +216,15 @@ def run_baseline(
             except ToolInputError as exc:
                 return Verdict(UNKNOWN, f"tool error: {exc}", []), len(observed)
     return Verdict(UNKNOWN, "call budget exhausted", []), len(observed)
+
+
+def record_only(case: dict[str, Any]) -> Verdict:
+    """What can be said from the discrepancy record alone, with no tools: the no-tools floor."""
+    suspects = case["suspects"]
+    if suspects and all(x["type"] == "ledger_entry" for x in suspects):
+        return Verdict(
+            "UNEXPLAINED_ADJUSTMENT",
+            "The only suspect is a ledger row that no order explains.",
+            [f"ledger:{suspects[0]['id']}"],
+        )
+    return Verdict(UNKNOWN, "The record alone does not show the cause.", [])

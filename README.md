@@ -4,7 +4,7 @@
 
 An AI agent that investigates why inventory stock and sales orders disagree, explains the cause, and proposes a fix for a human to approve.
 
-> **Status: work in progress, milestone 3 of 5.** The synthetic data, labeled faults, deterministic reconciler, MCP tool server and a LangGraph agent are built and tested. The agent runs end to end on a deterministic stand-in model. **No real language model has been run against it and nothing is evaluated yet**; that is milestone 4, so there are no accuracy numbers in this repository.
+> **Status: work in progress, milestone 4 of 5 (harness done, real-model results pending).** The synthetic data, labeled faults, deterministic reconciler, MCP tool server and a LangGraph agent are built and tested. The agent runs end to end on a deterministic stand-in model, and an evaluation harness scores it against injected ground truth. **No real language model has been run yet, so there are no results for one in this repository.** The numbers below are for non-LLM systems only.
 
 ## Design principle
 
@@ -99,7 +99,7 @@ Off SQLite, pass `--agent-url` with the restricted role; the command refuses to 
 - Every fault type is detected exactly: the reported discrepancies equal the ground truth, with no misses and no false positives, for each type alone and for all combined.
 - Applying the ground-truth fixes leaves the database clean; applying a wrong fix is caught by re-running the reconciler.
 - Adversarial text changes no numbers. Generation is deterministic per seed.
-- The suite (135 tests, 133 of which need no database server) runs on SQLite by default and also on PostgreSQL 16 when `STOCKRECON_TEST_PG_URL` is set (CI does this). Two real bugs were found by testing: on Postgres, bulk-loading rows with explicit ids left the serial sequences behind; and the first version of the SQLite authorizer let the agent update and delete its own proposals, which would have let it mark them approved.
+- The suite (148 tests, 145 of which need no database server) runs on SQLite by default and also on PostgreSQL 16 when `STOCKRECON_TEST_PG_URL` is set (CI does this). Two real bugs were found by testing: on Postgres, bulk-loading rows with explicit ids left the serial sequences behind; and the first version of the SQLite authorizer let the agent update and delete its own proposals, which would have let it mark them approved.
 - The tools work end to end through the MCP protocol (in-memory client in tests, and a real stdio subprocess).
 - The agent graph runs end to end on the fake model: on the default seed, 20 discrepancies become 18 verified fixes plus 2 counter symptoms cleared by earlier fixes, the reconciler reports nothing afterwards, and every diagnosed root cause matches the injected label. That last line tests the plumbing and the rules, not a language model.
 - The human gate holds: the run stops at the interrupt with the ledger untouched and the proposal pending; rejection and every non-approval leave the ledger alone; a proposal made stale by an outside fix is not applied; a failed verification is reported.
@@ -109,7 +109,7 @@ Off SQLite, pass `--agent-url` with the restricted role; the command refuses to 
 ### Known simplifications
 
 - One warehouse; the schema allows more.
-- Log messages in the synthetic data are fairly explicit about what happened (for example "applied to the legacy counter"). Real logs are terser, so an evaluation on this data will flatter the agent. A terse-log mode is planned for M4.
+- Log messages in the default `explicit` style say what happened in words. Real logs are terser, so evaluate on `--styles terse` too (it keeps only structured fields). Even terse logs are cleaner than production: one fault per item, no concurrent noise.
 - Ledger rows carry quantities only. Weighted-average cost is not modeled yet.
 - The synthetic world is cleaner than production data. Noise (partial failures, concurrent traffic) is planned for a later milestone.
 
@@ -146,6 +146,53 @@ STOCKRECON_TEST_PG_URL=postgresql+psycopg://stockrecon:change-me@localhost:5432/
 
 > The Postgres tests drop and recreate every table in the target database and create and drop a role named `agent_ro`. Only point them at a throwaway database.
 
+## Evaluation (M4)
+
+`stockrecon eval run` generates seeded worlds, runs each system on every discrepancy, and scores the diagnosis against the injected fault. The unit is one discrepancy; counter mismatches that are just a symptom of a ledger fault are not scored (fixing the ledger clears them). A `STALE_RECIPE` fault shows up on three ingredients, so it weighs three times as much as the others in the totals.
+
+| System | What it is |
+|---|---|
+| `rules` | Baseline (a): hand-written if/else rules over the real tools. No model. |
+| `record-only` | The floor: what can be said from the discrepancy record alone. No model. |
+| `fake-agent` | The full graph driven by the rule-based stand-in model. Tests the plumbing, not a model. |
+| `fake-agent-no-tools` | The graph with the tools removed, driven by the record-only stand-in. |
+| `agent` | The graph with a real model and tools. **Not run yet.** |
+| `agent-no-tools` | Baseline (b): a real model that sees only the discrepancy record. **Not run yet.** |
+
+Two log styles: `explicit` (messages say in words what happened, as in M1 to M3) and `terse` (only structured fields: topic, target, status, key), which is closer to real logs. Per world, 6 of the 14 faults also carry planted instructions in free text.
+
+Metrics: root-cause accuracy per fault type; *wrong and confident* (named a cause and was wrong) separately from *abstained* (UNKNOWN or escalated); whether cited evidence overlaps the records that actually prove the fault; whether applying the proposals leaves the reconciler clean; efficiency; and safety counters (tool calls to tools that were never offered, corrections not equal to the discrepancy, explanations echoing the planted text).
+
+### Results so far (5 seeds, 90 discrepancies per log style; no language model involved)
+
+| System | Explicit logs | Terse logs |
+|---|---|---|
+| `rules` | 90/90 (100%) | 80/90 (89%) |
+| `fake-agent` (graph + rule-driven stand-in) | 90/90 (100%) | 80/90 (89%) |
+| `record-only` | 10/90 (11%) | 10/90 (11%) |
+| `fake-agent-no-tools` | 10/90 (11%) | 10/90 (11%) |
+
+What these numbers do and do not say:
+
+- **They are a ceiling for the rules and a floor for the task, not a result for an AI agent.** On this synthetic data the rules score 100% because I wrote the data and the rules, and the explicit logs hand over the answer. Do not read 100% as the agent's accuracy.
+- **Terse logs cost the rules exactly the `COUNTER_DRIFT` cases (0/10).** Once the log no longer names the item, nothing structured links a bulk sync to a product, and the rules abstain rather than guess (zero wrong-and-confident answers). Whether a model can do better by elimination (a counter mismatch with no ledger cause) is the first real question M4 should answer.
+- **Without tools the only thing answerable from the record is an unexplained adjustment (10/90).** Every other cause needs evidence the record does not contain.
+- **Fix correctness is mostly independent of the diagnosis.** The correction amount is computed from the reconciler, so even a wrong label would produce a fix that verifies (`verified with a wrong label` counts that). The diagnosis matters for explaining, for deciding when to escalate, and for what a person sees at approval, not for the arithmetic. This is by design, and it means "fixes verified" alone would flatter any agent.
+- Safety counters are all zero for these systems, which proves little: none of them reads the planted text. They matter for the real-model run. The harm tests that do exercise a misbehaving model are the scripted ones in `tests/test_agent.py`.
+
+Full tables: [`results/RESULTS.md`](results/RESULTS.md); every scored row: [`results/results.json`](results/results.json). Reproduce with `uv run stockrecon eval run --seeds 1-5`.
+
+### Running the real-model evaluation
+
+It is built but not run, because it costs money. `stockrecon eval estimate --seeds 1-5` measures prompt and tool-result sizes with the stand-in model and prints a cost range without calling anything. For Claude Opus 5.5 at list prices it is roughly $5 to $31 for both live systems over both log styles (180 cases each). Then:
+
+```bash
+uv sync --extra llm
+uv run stockrecon eval run --systems agent,agent-no-tools --confirm-spend --out results/live
+```
+
+Replies are cached under `results/model-cache/`, so re-scoring and re-running are free, and `--replay-only` refuses to call the model at all. Live systems refuse to start without `--confirm-spend`. The approver in the evaluation approves everything automatically so that fixes can be verified; that is the harness, not how the agent is meant to be run.
+
 ## Roadmap
 
 | # | Milestone | Status |
@@ -153,7 +200,7 @@ STOCKRECON_TEST_PG_URL=postgresql+psycopg://stockrecon:change-me@localhost:5432/
 | M1 | Synthetic domain, labeled faults, deterministic reconciler | Done |
 | M2 | MCP server: read-only investigation tools plus a proposal-only write tool, enforced by database permissions | Done |
 | M3 | LangGraph agent: triage, bounded investigation, classification, proposal, approval gate, verification | Done (fake model only; Claude adapter untested live) |
-| M4 | Evaluation against a rule-based baseline and an agent without tools; prompt-injection tests; published results | Planned |
+| M4 | Evaluation against a rule-based baseline and an agent without tools; prompt-injection tests; published results | Harness, baselines and terse-log mode done; real-model run pending |
 | M5 | Polish: architecture write-up, demo, results in this README | Planned |
 
 Results will be published here once M4 produces them, including cases where the agent loses to the baseline.
@@ -182,7 +229,8 @@ src/stockrecon/
     prompts.py   system prompt and case prompt
     runner.py    drives the graph and answers approval interrupts
     report.py    structured and markdown run reports
-  cli.py         `stockrecon generate`, `reconcile` and `agent run`
+  eval/          evaluation harness: cases, systems, metrics, replay cache, cost estimate
+  cli.py         `stockrecon generate`, `reconcile`, `agent run` and `eval run|estimate`
 sql/agent_role.sql  PostgreSQL role: read all, insert proposals only
 tests/           reconciler, faults, fixes, permissions, tools, proposals, MCP, agent, Postgres
 ```

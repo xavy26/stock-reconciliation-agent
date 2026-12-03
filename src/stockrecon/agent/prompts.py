@@ -40,6 +40,12 @@ dropped.
 _FENCE = re.compile(r"```json\n(.*?)\n```", re.DOTALL)
 
 
+NO_TOOLS_NOTE = (
+    "\nIn this run you have no investigation tools. Answer from the discrepancy record alone, "
+    "and use UNKNOWN unless the record itself settles the cause."
+)
+
+
 def build_case_prompt(case: dict[str, Any], related: list[str]) -> str:
     lines = [
         "Investigate this discrepancy.",
